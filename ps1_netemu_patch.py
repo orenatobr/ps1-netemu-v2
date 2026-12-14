@@ -26,6 +26,7 @@ from cave_dpad import build as _dpad_cave
 from cave_overclock import build as _overclock_cave
 from cave_fullscreen import build as _fullscreen_cave
 from nodither import PATCHES as _NODITHER
+from sharp import build as _sharp_build
 from cave_memcard import build as _memcard_cave
 from cave_overscan import build as _overscan_cave
 from ps3mapi_patch import CODE, CONSTANTS
@@ -39,7 +40,9 @@ EXPECTED_KEY_REVISION = 0x1C
 EMPTY_STORED_BLOCK = b"\x00\x00\x00\xff\xff"  # non-final, zero-length deflate block
 CONTROL_OFF = 0x3A0  # control info; its last block holds the SHA-1 of the whole ELF
 CAVE_VA = 0x1A9380  # first aligned address after the stock text segment (ends 0x1a9368)
-CAVE_SIZE = 0x1200
+STOCK_TEXT_END = 0x1A9368
+CODE_SIZE = 0x1200  # the caves of the code; the sharp picture programs follow (data the RSX copies, 16 byte aligned)
+SHARP_VA = CAVE_VA + CODE_SIZE
 ELF_DIGEST_OFF = CONTROL_OFF + 0x30 + 0x10 + 0x14  # type-1 block (0x30) + header (0x10) + magic (0x14)
 
 
@@ -67,12 +70,14 @@ _OVERSCAN, _OVERSCAN_BYTES = _overscan_cave(OVERSCAN_VA)
 _FULLSCREEN, _FULLSCREEN_BYTES = _fullscreen_cave(FULLSCREEN_VA)
 _CDSPEED, _CDSPEED_BYTES = _cdspeed_cave(CDSPEED_VA)
 _OVERCLOCK, _OVERCLOCK_BYTES = _overclock_cave(OVERCLOCK_VA)
+_SHARP, _SHARP_BYTES = _sharp_build(SHARP_VA)
+CAVE_SIZE = CAVE_VA - STOCK_TEXT_END + CODE_SIZE + ((_SHARP_BYTES + 15) & ~15)  # how far the text segment grows
 assert _MEMCARD_BYTES <= DPAD_VA - CAVE_VA and _DPAD_BYTES <= OVERSCAN_VA - DPAD_VA
 assert _OVERSCAN_BYTES <= ANALOG_VA - OVERSCAN_VA
 assert ANALOG_VA - CAVE_VA + _ANALOG_BYTES <= FULLSCREEN_VA - CAVE_VA
 assert _FULLSCREEN_BYTES <= CDSPEED_VA - FULLSCREEN_VA
 assert _CDSPEED_BYTES <= OVERCLOCK_VA - CDSPEED_VA
-assert OVERCLOCK_VA - CAVE_VA + _OVERCLOCK_BYTES <= CAVE_SIZE
+assert OVERCLOCK_VA - CAVE_VA + _OVERCLOCK_BYTES <= CODE_SIZE
 PATCHES = (
     *(Patch(a, old, new, why) for a, old, new, why in CODE),
     *(Patch(a, 0, value, "float constant in a free TOC slot") for a, value in CONSTANTS),
@@ -83,6 +88,7 @@ PATCHES = (
     *(Patch(a, old, new, why) for a, old, new, why in _FULLSCREEN),
     *(Patch(a, old, new, why) for a, old, new, why in _CDSPEED),
     *(Patch(a, old, new, why) for a, old, new, why in _OVERCLOCK),
+    *(Patch(a, old, new, why) for a, old, new, why in _SHARP),
     *(Patch(a, old, new, why) for a, old, new, why in _NODITHER),
 )
 

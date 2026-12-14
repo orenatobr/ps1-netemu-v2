@@ -20,6 +20,7 @@ A patched `ps1_netemu.self` (the PS3's PS1 emulator) and an installer package fo
 | 12 | **Full Screen keeps the 3D in place** | In Full Screen the emulator's 3/4 scaling of the X of the geometry is off, so characters stay where they belong on pre-rendered backgrounds. |
 | 13 | **Faster loading from the HD** | Data sectors arrive 4 times faster than a real disc delivers them; FMV voices and CD music keep the pace of the disc. |
 | 14 | **Overclock (off by default)** | SELECT + R1 raises it (1.2x, 1.5x, 2x), SELECT + L1 lowers it; off every time the emulator starts. |
+| 15 | **Sharp picture** | The 15 bit picture is stretched with a sharp bilinear shader (DuckStation's "Bilinear (Sharp)"): as crisp as nearest, as even as bilinear, at every game width. |
 | 10 | **No dithering** | The ordered dither the PS1 GPU applies to shaded polygons is gone: gradients are smooth on a modern TV. |
 
 Confirmed on a console (Castlevania: Symphony of the Night and Chrono Cross, NTSC, webMAN MOD 1.47.48): features
@@ -188,7 +189,11 @@ webMAN's FTP cannot rename over an existing file (delete the old one first), and
 - Analog is not forced at boot: a game that never talks DualShock cannot be told apart from a digital-only game.
 - A disc image whose root directory is marked hidden (Legend of Mana) does not mount: error 80028F17, with the stock
   emulator too. Open the installer app once (it repairs the image) or run `unhide_iso.py` (next section).
-- The patched binary is Sony's code with a few dozen words changed plus about 2.5 KB of new code. Use it on your
+- The sharp picture (feature 15) is checked by running its shader in a simulator and the filter selection in the PowerPC
+  interpreter; it was not seen on a console yet (the console was off while it was written). If a game shows garbage or a
+  flat colour, restore the original with Triangle in the installer and open an issue.
+- There is no internal resolution scale (DuckStation's upscaler); see feature 15 for why it cannot be done here.
+- The patched binary is Sony's code with a few dozen words changed plus about 8 KB of new code and data. Use it on your
   own console only; this repository is private for that reason, so downloads need the owner's login.
 
 ## A game that does not start: error 80028F17 with a hidden root directory
@@ -219,7 +224,8 @@ untouched. The raw sector checksum (EDC/ECC) is not recomputed and nothing check
 |---|---|
 | `ps1_netemu_patch.py` | Unpacks the SELF, applies every patch, grows the text segment (`extend_text`), repacks, recomputes the hashes |
 | `ps3mapi_patch.py` | The in-place word patches (`CODE`, `CONSTANTS`) and the live patcher |
-| `cave_dpad.py` (also the Parasite Eve d-pad), `cave_analog.py`, `cave_memcard.py`, `cave_percard.py`, `cave_fullscreen.py`, `nodither.py` | New code placed in the 4 KB text segment extension (`0x1a9380`) |
+| `cave_dpad.py` (also the Parasite Eve d-pad), `cave_analog.py`, `cave_memcard.py`, `cave_percard.py`, `cave_fullscreen.py`, `nodither.py` | New code placed in the text segment extension (`0x1a9380`) |
+| `sharp.py`, `fpasm.py` | The sharp picture: two new fragment programs (placed in the text segment extension, after the caves) and the filter word; `fpasm.py` is the assembler and disassembler of RSX fragment programs they are written with |
 | `unhide_iso.py` | Clears the ISO9660 hidden flag of the root directory of a disc image (Legend of Mana) |
 | `ppcasm.py` | Tiny PowerPC assembler with labels, only what the caves use |
 | `tests/` | `test_patch.py` (container), `test_emulation.py` (runs the real emulator code in a PowerPC interpreter) |
@@ -233,8 +239,9 @@ encrypted again. The section HMAC-SHA1s inside the metadata and the ELF SHA-1 in
 The ECDSA signature stays as it was: this console does not check it, but it does check the hashes (it rejects a file
 whose hashes are stale with error `80010017`).
 
-The text segment is extended by 4 KB (`p_filesz` and `p_memsz` of program header 0, in the ELF and in the SELF's
-copy); the page was already mapped up to `0x1b0000`, so no address space is added. That space holds the new code.
+The text segment is extended by about 6.6 KB (`p_filesz` and `p_memsz` of program header 0, in the ELF and in the SELF's
+copy; `CAVE_SIZE` in `ps1_netemu_patch.py`); the page was already mapped up to `0x1b0000`, so no address space is added.
+That space holds the new code (`0x1a9380` to `0x1aa580`) and the two sharp picture programs (`0x1aa580` to `0x1aad20`).
 The code cave is read-only memory, so state that changes at run time lives in free words of the data segment
 (`0x1be780` for the card name).
 
@@ -304,9 +311,49 @@ program is loaded when the emulator starts, so the effect shows only after insta
 The menu of the emulator has two options, "Screen mode" and "Smoothing". Their effect on the geometry is described above,
 but the picture the overscan cave builds still breaks when they change. They cannot be forced from the emulator code: with Smoothing switched on, none of the 61 settings of the emulator (0 to
 60, read through PS3MAPI at `base + 0x14 + 4 * index`, base from TOC slot `-0x7e94`) changed, so the two options live
-outside that table, like the vibration option of feature 3 (the system menu keeps them). Keep them at Normal and Disabled.
+outside that table, like the vibration option of feature 3 (the system menu keeps them). Keep Screen mode at Normal
+or Full Screen as you like; since feature 15 the 15 bit picture is filtered the same way whatever Smoothing says.
 An earlier build forced bits 0 and 1 of setting 49, which the display handler reads; it was removed because it never
 controlled those options.
+
+### 15. Sharp picture, and why there is no upscaler like DuckStation's
+
+**Is the emulator at 720p?** The output surfaces are 1280x720 (measured on the console: pitch 5120), but only the
+last step is: the PS1 GPU is emulated in software on the SPUs (`gpusoft.cc`) at the native resolution into a 1024x512
+VRAM, and the RSX only draws the part of it the game displays on one textured quad. A 320x240 game is a 320x240 picture
+stretched to 960x720 (Normal) or 1280x720 (Full Screen).
+
+**DuckStation's upscaler is not possible here.** What DuckStation calls upscaling is the internal resolution scale of its
+hardware renderer (OpenGL/Vulkan/D3D): it draws the polygons again at 2x to 16x the native size, with PGXP for the
+geometry. Here the polygons are rasterised by SPU code into a fixed 1024x512 VRAM that the games also read and write
+as data (framebuffer copies, texture uploads, CLUT); there is no polygon list for the RSX to redraw and no room in the
+SPU local store for a bigger VRAM. It would be a new GPU emulation, not a patch of this binary. What DuckStation also
+has, and this can do, is its display scaling filter: **Bilinear (Sharp)**.
+
+**The filter.** `0x1159f4` sets the texture filter of the 15 bit picture from r31, `2 - flag`: LINEAR (blurry: every
+edge between two game pixels is smeared over about a pixel and a half) or NEAREST (crisp, but at a scale
+that is not a whole number some game pixels get one output pixel more than the next: uneven lines at 232 lines to 720,
+uneven columns at 512 or 640 wide). `sharp.py` keeps the hardware bilinear filter and moves the sample point instead,
+in the fragment program: with `u` in texels (the picture texture is `A8R8G8B8|LN|UN`, unnormalised), `b = floor(u + 0.5)`
+the nearest texel edge and `s` the output pixels per texel (`1 / |du/dx|`, from the derivative of the coordinate, kept
+between 1 and 16), it samples at `b + clamp((u - b) * s, -0.5, 0.5)`, and the same for `v` with `dv/dy`. Inside a texel
+the sample is the middle of the texel (no blur) and the blend happens only in a band one output pixel wide around each
+edge, whatever the width the game uses and whatever Screen Mode. The two programs of the 15 bit picture (`fp1`, and
+`fp2` for setting 49 bit 0 set) are copies in the cave with these 14 instructions in front of their texture read and
+the stock instructions untouched after it; the init code reads their addresses from TOC slots (`0x1bc61c`, `0x1bc620`),
+which now point to the copies. The filter word is forced to LINEAR (`li r31,2` at `0x114214`), so the emulator's
+Smoothing option no longer changes this picture. The 24 bit picture (FMV) reads three texels per pixel by hand with
+`fp3` and `fp4` and keeps its constant NEAREST filter at `0x1155b4`.
+
+Tested: the assembler against the 521 instructions of the emulator's 15 own fragment programs (decode then encode gives
+the same bits, and three symbolic instructions give the stock compiler's exact words); the shader in a simulator
+against the formula (11 scales, both axes, negative and zero derivatives, no NaN) and against a bilinear sampler on a
+stripe pattern (one blended pixel per edge at every scale, none missing); the real emulator code run in the PowerPC
+interpreter, which hands LINEAR or NEAREST to the RSX by the flag in the stock build and LINEAR always in the patched
+one; the new programs parse to their last instruction with one end flag and the header fields consistent; every other
+program and the 24 bit path are byte for byte the stock ones. **Not tested: the RSX itself** (derivatives of the
+interpolated coordinate and the exact meaning of the bits are taken from the public RPCS3 decoder and the stock
+encodings; the console was off).
 
 ### Tests
 
@@ -362,6 +409,7 @@ reading the RSX video memory (`0xC0xxxxxx`) is not possible through it.
 | Writing the vibration block flag (`X + 0x84`) | the pad thread resets it every cycle |
 | Creating the card with `0x200` as the create flag | `0x200` is `O_TRUNC`; PS3 flags are octal, `O_CREAT` is `0x40` |
 | Handing the card to slot 1 without the extension | the Assign Slots menu showed slot 1 empty |
+| An internal resolution scale like DuckStation's | not possible: the GPU is a software rasteriser into a fixed 1024x512 VRAM (feature 15) |
 
 ## Restore
 

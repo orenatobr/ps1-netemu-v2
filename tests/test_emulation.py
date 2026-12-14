@@ -89,6 +89,8 @@ class Cpu:
                 self.r[rt] = self.rd((self.ra0(ra) + _s16(w & 0xFFFF)) & M64, 1)
             elif op == 7:  # mulli
                 self.r[rt] = (self.r[ra] * _s16(w & 0xFFFF)) & M64
+            elif op == 8:  # subfic: rt = imm - ra
+                self.r[rt] = (_s16(w & 0xFFFF) - self.r[ra]) & M64
             elif op == 44:  # sth
                 self.wr((self.ra0(ra) + _s16(w & 0xFFFF)) & M64, 2, self.r[rt] & 0xFFFF)
             elif op == 38:  # stb
@@ -188,6 +190,10 @@ class Cpu:
                     self.r[rt] = self.rd((self.ra0(ra) + self.r[rb]) & M64, 4)
                 elif xo == 444:  # or (mr)
                     self.r[ra] = self.r[rt] | self.r[rb]
+                elif xo == 316:  # xor (RS in the RT slot, RA is the destination)
+                    self.r[ra] = self.r[rt] ^ self.r[rb]
+                elif xo == 824:  # srawi (RS in the RT slot, RA is the destination, SH in the RB slot)
+                    self.r[ra] = (_s32(self.r[rt]) >> rb) & M64
                 elif xo == 0:  # cmpw
                     a, b = _s32(self.r[ra]), _s32(self.r[rb])
                     self.cr[(w >> 23) & 7] = (int(a < b), int(a > b), int(a == b))
