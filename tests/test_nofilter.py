@@ -88,13 +88,15 @@ class Frame:
         return len(self.args("draw")) + sum(1 for v in self.inline(0x1808) if v == [8])
 
 
-def run_frame(elf: bytes, bpp24: int = 0, upconvert: int = 0, setting49: int = 0, field: int = 0) -> Frame:
+def run_frame(elf: bytes, bpp24: int = 0, upconvert: int = 0, setting49: int = 0, field: int = 0, width: int = 320,
+              height: int = 240, special: int = 0) -> Frame:
     """Run the display function once. `bpp24`: the display is 24 bit; `upconvert`: 0 Normal, 1 or 2 Full Screen;
-    `field`: the interlaced field flag the function derives its filter from (bytes 72..83 of the pad-sized struct)."""
+    `field`: the interlaced field flag the function derives its filter from (bytes 72..83 of the state struct);
+    `width`, `height`: the displayed area; `special`: the descriptor word at +40 (it skips the per-width geometry)."""
     cpu = S.Ppc(elf)
     cpu.r[1], cpu.r[2], cpu.r[3] = STACK, TOC, DESC
-    for off, value in ((8, 320), (12, 240), (16, bpp24), (28, 16), (32, 256)):
-        cpu.wr(DESC + off, 4, value)  # the displayed area: 320 x 240 at (0, 0), the colour depth flag at +16
+    for off, value in ((8, width), (12, height), (16, bpp24), (28, 16), (32, 256), (40, special)):
+        cpu.wr(DESC + off, 4, value)  # the displayed area at (0, 0), the colour depth flag at +16
     cpu.wr(CTX, 4, BUF)
     cpu.wr(CTX + 4, 4, BUF + 0x100000)
     cpu.wr(CTX + 8, 4, BUF)
@@ -109,6 +111,7 @@ def run_frame(elf: bytes, bpp24: int = 0, upconvert: int = 0, setting49: int = 0
     for slot, program in ((-30616, -30484), (-30632, -30480), (-30624, -30476), (-30640, -30472)):
         cpu.wr(glob(elf, slot), 4, glob(elf, program))  # the colour programs of the first draw
     cpu.wr(glob(elf, -30600), 4, glob(elf, -30452))  # the program of the second draw of Full Screen
+    cpu.wr(glob(elf, -30720), 4, glob(elf, -30488))  # and its vertex program (and the one of the first draw)
     cpu.wr(glob(elf, -30644), 1, 0xE2)  # A1R5G5B5|LN|UN: the VRAM as the 15 bit picture
     cpu.wr(glob(elf, -30656), 1, 0xE1)  # B8|LN|UN: the VRAM as bytes, for the 24 bit picture
     for off, value in ((404, 0xE5), (405, 1), (406, 2)):
@@ -179,15 +182,16 @@ def test_stock_15_bit_first_draw_is_linear_and_normal_second_draw_is_the_cosine_
     frame = run_frame(stock, setting49=setting49)
     assert filters(frame) == [(LINEAR, LINEAR), (NEAREST, NEAREST)]  # VRAM -> buffer LINEAR, buffer -> screen NEAREST taps
     assert bound(frame, "fragment")[:2] == ["fp1" if setting49 in (0, 2) else "fp2", "fp5"]
-    assert bound(frame, "vertex")[1] == "vp1"
+    assert bound(frame, "vertex") == ["vp0", "vp1", "vp0"]  # first draw, second draw, back to the first draw's
     assert frame.draws == 2
 
 
 @pytest.mark.parametrize("upconvert", [1, 2])
-def test_stock_full_screen_second_draw_is_linear(elfs, upconvert):
+def test_stock_full_screen_second_draw_is_linear_with_the_plain_programs(elfs, upconvert):
     stock, _ = elfs
     frame = run_frame(stock, upconvert=upconvert)
     assert filters(frame) == [(LINEAR, LINEAR), (LINEAR, LINEAR)]
+    assert bound(frame, "fragment")[1] == "fp0" and set(bound(frame, "vertex")) == {"vp0"}
     assert frame.draws == 2
 
 
@@ -217,7 +221,7 @@ def test_normal_draws_the_buffer_with_the_plain_programs(elfs, setting49, first)
     _, patched = elfs
     frame = run_frame(patched, setting49=setting49)
     assert bound(frame, "fragment")[:2] == [first, "fp0"]  # the colour program is as before; no cosine blend
-    assert bound(frame, "vertex")[1] == "vp0"  # and no half texel offset in u
+    assert bound(frame, "vertex") == ["vp0"] * 3  # and no half texel offset in u
     assert "fp5" not in bound(frame, "fragment") and "vp1" not in bound(frame, "vertex")
 
 
@@ -231,6 +235,30 @@ def test_full_screen_binds_what_it_bound_before(elfs):
     stock, patched = elfs
     for upconvert in (1, 2):
         assert bound(run_frame(patched, upconvert=upconvert), "fragment") == bound(run_frame(stock, upconvert=upconvert), "fragment")
+
+
+@pytest.mark.parametrize("upconvert", [0, 1])
+@pytest.mark.parametrize("height", [240, 480])
+@pytest.mark.parametrize("width", [256, 320, 368, 384, 512, 640])
+def test_every_width_and_height_of_a_game_is_sampled_nearest(elfs, width, height, upconvert):
+    """The display function branches on the width (256, 320, 384, 512, 640 and the rest) and the height."""
+    stock, patched = elfs
+    frame = run_frame(patched, width=width, height=height, upconvert=upconvert)
+    assert filters(frame) == [(NEAREST, NEAREST)] * 2 and frame.draws == 2
+    if upconvert == 0:
+        assert bound(frame, "fragment")[1] == "fp0" and set(bound(frame, "vertex")) == {"vp0"}
+    stock_frame = run_frame(stock, width=width, height=height, upconvert=upconvert)
+    assert (LINEAR, LINEAR) in filters(stock_frame) or upconvert == 0  # the stock build blurred it (Normal: the cosine blend)
+    assert [n for n, _ in stock_frame.calls] == [n for n, _ in frame.calls]  # and made the same calls
+
+
+@pytest.mark.parametrize("upconvert", [0, 1])
+def test_with_the_special_descriptor_word_only_the_second_draw_runs_and_it_is_nearest(elfs, upconvert):
+    """The word at +40 skips the first draw (nothing new to convert); the buffer is still stretched to the screen."""
+    stock, patched = elfs
+    frame = run_frame(patched, special=1, upconvert=upconvert)
+    assert filters(frame) == [(NEAREST, NEAREST)] and frame.draws == 1
+    assert filters(run_frame(stock, special=1, upconvert=upconvert)) == ([(NEAREST, NEAREST)] if upconvert == 0 else [(LINEAR, LINEAR)])  # Normal: the cosine blend
 
 
 def test_normal_sends_the_same_inline_commands_and_makes_the_same_calls(elfs):
