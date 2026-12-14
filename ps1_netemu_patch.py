@@ -26,6 +26,7 @@ from cave_dpad import build as _dpad_cave
 from cave_overclock import build as _overclock_cave
 from cave_fullscreen import build as _fullscreen_cave
 from nodither import PATCHES as _NODITHER
+from nofilter import PATCHES as _NOFILTER
 from cave_memcard import build as _memcard_cave
 from cave_overscan import build as _overscan_cave
 from ps3mapi_patch import CODE, CONSTANTS
@@ -84,6 +85,7 @@ PATCHES = (
     *(Patch(a, old, new, why) for a, old, new, why in _CDSPEED),
     *(Patch(a, old, new, why) for a, old, new, why in _OVERCLOCK),
     *(Patch(a, old, new, why) for a, old, new, why in _NODITHER),
+    *(Patch(a, old, new, why) for a, old, new, why in _NOFILTER),
 )
 
 

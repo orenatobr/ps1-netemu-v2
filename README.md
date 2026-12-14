@@ -20,6 +20,7 @@ A patched `ps1_netemu.self` (the PS3's PS1 emulator) and an installer package fo
 | 12 | **Full Screen keeps the 3D in place** | In Full Screen the emulator's 3/4 scaling of the X of the geometry is off, so characters stay where they belong on pre-rendered backgrounds. |
 | 13 | **Faster loading from the HD** | Data sectors arrive 4 times faster than a real disc delivers them; FMV voices and CD music keep the pace of the disc. |
 | 14 | **Overclock (off by default)** | SELECT + R1 raises it (1.2x, 1.5x, 2x), SELECT + L1 lowers it; off every time the emulator starts. |
+| 15 | **No blur: nearest neighbour** | The picture is sampled nearest neighbour in Normal and in Full Screen (the cosine blend of Normal and the bilinear filter of Full Screen are gone): every game pixel has hard edges. |
 | 10 | **No dithering** | The ordered dither the PS1 GPU applies to shaded polygons is gone: gradients are smooth on a modern TV. |
 
 Confirmed on a console (Castlevania: Symphony of the Night and Chrono Cross, NTSC, webMAN MOD 1.47.48): features
@@ -188,6 +189,10 @@ webMAN's FTP cannot rename over an existing file (delete the old one first), and
 - Analog is not forced at boot: a game that never talks DualShock cannot be told apart from a digital-only game.
 - A disc image whose root directory is marked hidden (Legend of Mana) does not mount: error 80028F17, with the stock
   emulator too. Open the installer app once (it repairs the image) or run `unhide_iso.py` (next section).
+- Nearest neighbour (feature 15) is checked by running the real display function in a PowerPC simulator, not seen on a
+  console yet (it was off while this was written). At a scale that is not a whole number some game pixels are one output
+  pixel wider than the next; that is the price of no blur.
+- There is no internal resolution scale (DuckStation's upscaler); see feature 15 for why it cannot be done here.
 - The patched binary is Sony's code with a few dozen words changed plus about 2.5 KB of new code. Use it on your
   own console only; this repository is private for that reason, so downloads need the owner's login.
 
@@ -221,6 +226,8 @@ untouched. The raw sector checksum (EDC/ECC) is not recomputed and nothing check
 | `ps3mapi_patch.py` | The in-place word patches (`CODE`, `CONSTANTS`) and the live patcher |
 | `cave_dpad.py` (also the Parasite Eve d-pad), `cave_analog.py`, `cave_memcard.py`, `cave_percard.py`, `cave_fullscreen.py`, `nodither.py` | New code placed in the 4 KB text segment extension (`0x1a9380`) |
 | `unhide_iso.py` | Clears the ISO9660 hidden flag of the root directory of a disc image (Legend of Mana) |
+| `nofilter.py` | The five words that make every stretch of the picture nearest neighbour (feature 15) |
+| `tests/ppcsim.py` | A PowerPC simulator for whole emulator functions; `tests/test_nofilter.py` runs the display function with it |
 | `ppcasm.py` | Tiny PowerPC assembler with labels, only what the caves use |
 | `tests/` | `test_patch.py` (container), `test_emulation.py` (runs the real emulator code in a PowerPC interpreter) |
 | `installer/` | The PS3 app (PSL1GHT), its tests and the packaging tools |
@@ -308,6 +315,61 @@ outside that table, like the vibration option of feature 3 (the system menu keep
 An earlier build forced bits 0 and 1 of setting 49, which the display handler reads; it was removed because it never
 controlled those options.
 
+### 15. No blur: nearest neighbour, and why there is no upscaler like DuckStation's
+
+**Is the emulator at 720p?** The output surfaces are 1280x720 (pitch 5120, measured on the console), but only the last
+step is: the PS1 GPU is emulated in software on the SPUs (`gpusoft.cc`) at the native size into a 1024x512 VRAM, and the
+RSX only draws the part of it the game displays. A 320x240 game is a 320x240 picture stretched to about 939x720 (Normal, the picture
+fills 97.8% of a 960 pixel 4:3 window) or 1280x720 (Full Screen).
+
+**DuckStation's upscaler is not possible here.** What DuckStation calls upscaling is the internal resolution scale of its
+hardware renderer (OpenGL, Vulkan, D3D): it draws the polygons again at 2x to 16x the native size, with PGXP for the
+geometry. Here the polygons are rasterised by SPU code into a fixed 1024x512 VRAM that games also read and write as
+data (framebuffer copies, texture uploads, CLUT); there is no polygon list for the RSX to redraw and no room in the SPU
+local store for a bigger VRAM. It would be a new GPU emulation, not a patch of this binary. What DuckStation also has,
+and what is possible, is its display scaling: nearest neighbour here, "Bilinear (Sharp)" below.
+
+**The picture is drawn twice, and only the second draw scales it** (found by running the display function, `0x113f08`,
+in `tests/ppcsim.py`):
+
+| Draw | Reads | Writes | Stock | Now |
+|---|---|---|---|---|
+| 1 | VRAM, A1R5G5B5 (15 bit) or B8 (24 bit, FMV) | a 720x512 A8R8G8B8 buffer (the render target, pitch 2880) | 15 bit: colour program `fp1`/`fp2`, filter LINEAR (`r31 = 2 - flag` at `0x114214`; NEAREST for an interlaced field); 24 bit: `fp3`/`fp4`, NEAREST | 15 bit NEAREST (`li r31,1`) |
+| 2, Normal | the buffer | the 1280x720 screen, a 4:3 window | `vp1` + `fp5`: a shader that blends the two nearest texels with a cosine weight (NEAREST taps); `vp1` adds half a texel to u | `vp0` + `fp0`, a plain texture read, NEAREST (the pair Full Screen already uses) |
+| 2, Full Screen | the buffer | the screen, edge to edge | `vp0` + `fp0` with filter LINEAR (`li r6,2`, `li r7,2` at `0x115d78`) | NEAREST |
+
+The first draw is a colour conversion, not a stretch: the second draw reads only the declared area of the buffer (its
+texture coordinates are the size of that area, 253x238 in Castlevania, measured on the console with an earlier build),
+so the game is written at its own size into a corner of the 720x512 buffer. Its LINEAR filter does nothing while the
+pixels line up and would blur if they did not; NEAREST cannot blur either way. The blur was in the second draw, the only
+one that scales: the cosine blend in Normal (a 3x stretch of 320 wide, smoothed over a full game pixel) and the bilinear
+filter in Full Screen. `nofilter.py` changes five words: the three filter loads, and the two TOC slots (`0x1bc664`,
+`0x1bc668`) the init code takes the programs of Normal's second draw from, which now name `vp0` and `fp0`. Nothing new runs
+on the RSX: those are the programs Full Screen already draws with (the init code stores `vp0` in `0x1620378`, the vertex
+program Full Screen binds, and `fp0` in `0x1620478`). The 24 bit picture and the interlaced field already used NEAREST.
+
+What it costs: with no blending a game pixel is a whole number of output pixels only when the scale is whole. Full Screen
+is exact for 320 wide (4x), 256 wide (5x) and 640 wide (2x). Normal draws the picture 939 pixels wide (the 4:3 window of
+feature 1), so 320 wide is 2.93x: three output pixels for every game pixel but one in fifteen, which gets two. Elsewhere
+neighbouring game pixels differ by one output pixel. Vertically a 240 line game shows its 232 lines over 720 pixels
+(3.1x, one row in ten is one pixel longer, hardly visible) and a 480 line one is 1.55x. The coarse cases, where adjacent
+pixels alternate 1 and 2 output pixels or 2 and 3, are 640 wide in Normal (1.47x), 512 wide in Normal (1.83x), 384 and 368
+wide in Normal (2.4x and 2.6x), 480 lines (1.55x) and 512 wide in Full Screen (2.5x): look at those on the TV first.
+This is what nearest neighbour is; a filter that evens them out needs a shader in the second draw.
+
+**A sharper compromise was written and not shipped.** DuckStation's "Bilinear (Sharp)" (the sample point stays in the
+middle of the game pixel except in a band one output pixel wide around each pixel edge, so edges are crisp and uneven
+pixels are blended) needs a new fragment program. One was written, with an assembler for RSX fragment programs
+(`fpasm.py`, bit exact against the emulator's own 521 instructions), and tested in a simulator, but it was put in the first
+draw, which does not scale, and a shader that cannot be seen on a console should not be the default of a release. It is
+kept on the branch `feat/sharp-bilinear-picture` of this repository as a start for a version in the second draw.
+
+Tested: the real display function run in the simulator for every combination of 15/24 bit, Normal/Full Screen, the four
+values of setting 49 and the interlaced field. The stock build shows LINEAR and the cosine blend where described above; the
+patched one shows NEAREST at every texture bind (library calls and inline commands), the plain programs in Normal,
+the same inline commands and calls as before, and the stock programs of the 24 bit picture and of Full Screen. The five
+patched words are the only difference. **Not tested: a console.**
+
 ### Tests
 
 The tests run the **real emulator code** (the original and the patched words) in a small PowerPC interpreter that
@@ -362,6 +424,8 @@ reading the RSX video memory (`0xC0xxxxxx`) is not possible through it.
 | Writing the vibration block flag (`X + 0x84`) | the pad thread resets it every cycle |
 | Creating the card with `0x200` as the create flag | `0x200` is `O_TRUNC`; PS3 flags are octal, `O_CREAT` is `0x40` |
 | Handing the card to slot 1 without the extension | the Assign Slots menu showed slot 1 empty |
+| An internal resolution scale like DuckStation's | not possible: the GPU is a software rasteriser into a fixed 1024x512 VRAM (feature 15) |
+| A sharp bilinear shader in the first draw | the first draw is a 1:1 conversion, the second one scales; kept on `feat/sharp-bilinear-picture` |
 
 ## Restore
 
