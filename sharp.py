@@ -11,7 +11,7 @@ This is DuckStation's "Bilinear (Sharp)": the texture coordinate is pulled to th
 but in a band one output pixel wide around each texel edge, and the hardware bilinear filter then blends only inside
 that band. With u in texels, b = floor(u + 0.5) the nearest edge, d = u - b in [-0.5, 0.5) and s the output pixels per
 texel (1 / |du/dx|, from the derivative of the interpolated coordinate), the shader samples at `b + clamp(d * s, -0.5, 0.5)`,
-and the same for v with 1 / |dv/dy|. Whatever the game's width or Screen Mode, the transition is one pixel, so the
+and the same for v with 1 / |dv/dy|. Whatever the game's width, the transition is one pixel, so the
 picture is as sharp as nearest and as even as bilinear. s is kept inside [1, 16] so a bad derivative cannot make NaNs.
 
 How it is wired:
@@ -19,10 +19,10 @@ How it is wired:
   * the init code reads the program of the second draw of Full Screen from the TOC slot `0x1bc63c` (it holds `fp0`;
     one reader, `0x116a48`) and uploads its microcode with the size the program header gives, so pointing the slot to a
     new, longer program in the cave is all it takes. The filter of Full Screen is LINEAR already;
-  * Normal (`vp1` + `fp5`, a cosine blend taking two NEAREST taps; `vp1` adds half a texel to u) is switched to the same
-    program: the slots `0x1bc664` and `0x1bc668` (read once at init, `0x117180`, `0x117200`) name `vp0` and the new
-    program, and its filter, an inline command built at `0x1155b4` (`lis r0,0x0101`, NEAREST), becomes LINEAR
-    (`lis r0,0x0202`). The first draw is not touched: NEAREST there (`li r31,1`) black-screened Chrono Cross.
+  * Normal (`vp1` + `fp5`, a cosine blend taking two NEAREST taps) is left as it was: a version of it that uses the same
+    program (the slots `0x1bc664`, `0x1bc668` and the inline filter at `0x1155b4`) was built as test package 30B and not
+    tried on a console, so it is not in the release. The first draw is not touched either: NEAREST there (`li r31,1`)
+    black-screened Chrono Cross.
 """
 from __future__ import annotations
 
@@ -33,9 +33,6 @@ import fpasm as F
 FP0_VA = 0x1BEBA4  # stock CgBinaryProgram of the second draw of Full Screen: one instruction, TEX R0, f[TEX0], tex0
 VP0, VP1, FP5 = 0x1BE864, 0x1BE9D4, 0x1BFC24
 FS_SLOT = 0x1BC63C  # TOC slot the init code reads the Full Screen program from (stock: FP0_VA)
-N_VP_SLOT, N_FP_SLOT = 0x1BC664, 0x1BC668  # TOC slots of the second draw of Normal (stock: VP1, FP5)
-N_FILTER_VA = 0x1155B4  # stock: lis r0,0x0101 (min = mag = NEAREST of the inline filter command of Normal)
-N_FILTER_STOCK, N_FILTER_NEW = 0x3C000101, 0x3C000202
 HEAD_BYTES = 0x100  # header, parameters and strings; the microcode starts right after
 UCODE_SIZE_OFF, TOTAL_SIZE_OFF = 0x18, 0x08  # header fields: microcode size, total size
 CONF_OFF = 0xE0  # the fragment program configuration: +0 slots, +0x10 (register count << 8 | flags)
@@ -131,17 +128,12 @@ def build(cave_va: int) -> tuple[list[tuple[int, int, int, str]], int]:
         cave_va: Where the program starts (16 byte aligned).
 
     Returns:
-        The (va, old, new, what) patches (the program, the three TOC slots, the filter word of Normal) and the bytes
+        The (va, old, new, what) patches (the program and the TOC slot of Full Screen) and the bytes
         used from `cave_va`.
     """
     blob = program()
     padded = blob + b"\0" * (-len(blob) % 4)
     patches = [(cave_va + 4 * i, 0, word, "sharp picture program")
                for i, (word,) in enumerate(struct.iter_unpack(">I", padded)) if word]  # the cave is zero already
-    patches += [
-        (FS_SLOT, FP0_VA, cave_va, "TOC: the second draw of Full Screen uses the sharp program"),
-        (N_VP_SLOT, VP1, VP0, "TOC: the second draw of Normal uses the plain vertex program"),
-        (N_FP_SLOT, FP5, cave_va, "TOC: the second draw of Normal uses the sharp program, not the cosine blend"),
-        (N_FILTER_VA, N_FILTER_STOCK, N_FILTER_NEW, "lis r0,0x0202: the second draw of Normal is filtered LINEAR"),
-    ]
+    patches.append((FS_SLOT, FP0_VA, cave_va, "TOC: the second draw of Full Screen uses the sharp program"))
     return patches, len(blob)

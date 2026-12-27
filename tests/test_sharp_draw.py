@@ -232,14 +232,14 @@ def test_full_screen_second_draw_runs_the_sharp_program_with_the_linear_filter(e
 
 @pytest.mark.parametrize("bpp24", [0, 1])
 @pytest.mark.parametrize("setting49", [0, 1, 2, 3])
-def test_normal_second_draw_runs_the_sharp_program_with_the_plain_vertex_program_and_linear(elfs, bpp24, setting49):
+@pytest.mark.parametrize("field", [0, 1])
+def test_normal_is_exactly_as_before(elfs, bpp24, setting49, field):
+    """Normal keeps the cosine blend (the variant with the sharp program is test package 30B, not tried on a console)."""
     stock, patched = elfs
-    frame = run_frame(patched, bpp24=bpp24, setting49=setting49)
-    before = run_frame(stock, bpp24=bpp24, setting49=setting49)
-    assert bound(frame, "fragment")[1] == "0x%x" % sharp_va() and bound(before, "fragment")[1] == "fp5"
-    assert bound(frame, "vertex") == ["vp0"] * 3 and bound(before, "vertex") == ["vp0", "vp1", "vp0"]
-    assert filters(frame) == [filters(before)[0], (LINEAR, LINEAR)]  # the cosine blend took NEAREST taps; the shader needs LINEAR
-    assert frame.draws == 2
+    a = run_frame(stock, bpp24=bpp24, setting49=setting49, field=field)
+    b = run_frame(patched, bpp24=bpp24, setting49=setting49, field=field)
+    assert a.commands == b.commands and a.calls == b.calls
+    assert bound(b, "fragment")[1] == "fp5" and bound(b, "vertex") == ["vp0", "vp1", "vp0"]
 
 
 @pytest.mark.parametrize("bpp24", [0, 1])
@@ -261,18 +261,10 @@ def test_full_screen_sends_exactly_the_same_inline_commands(elfs):
     assert run_frame(stock, upconvert=1).commands == run_frame(patched, upconvert=1).commands
 
 
-def test_normal_differs_only_in_the_filter_command(elfs):
-    stock, patched = elfs
-    a, b = run_frame(stock).commands, run_frame(patched).commands
-    assert len(a) == len(b)
-    assert [i for i, (x, y) in enumerate(zip(a, b)) if x != y] == [i for i, (x, y) in enumerate(zip(a, b)) if x[0] == 0x1A14 and x != y]
-    assert [(x[1], y[1]) for x, y in zip(a, b) if x != y] == [([0x01012000], [0x02022000])]
-
-
-@pytest.mark.parametrize("upconvert", [0, 1])
+@pytest.mark.parametrize("upconvert", [1, 2])
 @pytest.mark.parametrize("height", [240, 480])
 @pytest.mark.parametrize("width", [256, 320, 368, 384, 512, 640])
-def test_every_width_and_height_of_a_game_runs_the_sharp_program(elfs, width, height, upconvert):
+def test_every_width_and_height_of_a_game_runs_the_sharp_program_in_full_screen(elfs, width, height, upconvert):
     """The display function branches on the width (256, 320, 384, 512, 640 and the rest) and the height."""
     stock, patched = elfs
     frame = run_frame(patched, width=width, height=height, upconvert=upconvert)
@@ -282,22 +274,23 @@ def test_every_width_and_height_of_a_game_runs_the_sharp_program(elfs, width, he
     assert [n for n, _ in before.calls] == [n for n, _ in frame.calls]
 
 
-@pytest.mark.parametrize("upconvert", [0, 1])
-def test_with_the_special_descriptor_word_only_the_second_draw_runs(elfs, upconvert):
+def test_with_the_special_descriptor_word_only_the_second_draw_runs(elfs):
     """The word at +40 skips the first draw (nothing new to convert); the buffer is still stretched with the sharp program."""
-    _, patched = elfs
-    frame = run_frame(patched, special=1, upconvert=upconvert)
+    stock, patched = elfs
+    frame = run_frame(patched, special=1, upconvert=1)
     assert frame.draws == 1 and filters(frame) == [(LINEAR, LINEAR)]
     assert bound(frame, "fragment")[0] == "0x%x" % sharp_va()  # (the first draw's program is bound again after it, as in stock)
+    assert run_frame(stock, special=1, upconvert=0).commands == run_frame(patched, special=1, upconvert=0).commands
 
 
 # ---- the patch ----------------------------------------------------------------------------------------------------
 
-def test_the_patch_changes_the_three_toc_slots_the_filter_word_and_the_cave(elfs):
+def test_the_patch_changes_the_full_screen_slot_and_the_cave_only(elfs):
     stock, patched = elfs
-    assert (word(patched, N.FS_SLOT), word(patched, N.N_VP_SLOT), word(patched, N.N_FP_SLOT)) == (sharp_va(), VP0, sharp_va())
-    assert (word(stock, N.FS_SLOT), word(stock, N.N_VP_SLOT), word(stock, N.N_FP_SLOT)) == (FP0, VP1, FP5)
-    assert (word(stock, N.N_FILTER_VA), word(patched, N.N_FILTER_VA)) == (0x3C000101, 0x3C000202)
+    assert (word(stock, N.FS_SLOT), word(patched, N.FS_SLOT)) == (FP0, sharp_va())
+    for slot in (0x1BC664, 0x1BC668):  # Normal's slots stay stock
+        assert word(patched, slot) == word(stock, slot)
+    assert word(patched, 0x1155B4) == word(stock, 0x1155B4) == 0x3C000101  # Normal's NEAREST filter command
 
 
 def test_the_first_draw_filter_word_is_stock(elfs):

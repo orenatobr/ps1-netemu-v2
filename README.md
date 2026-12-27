@@ -20,7 +20,7 @@ A patched `ps1_netemu.self` (the PS3's PS1 emulator) and an installer package fo
 | 12 | **Full Screen keeps the 3D in place** | In Full Screen the emulator's 3/4 scaling of the X of the geometry is off, so characters stay where they belong on pre-rendered backgrounds. |
 | 13 | **Faster loading from the HD** | Data sectors arrive 4 times faster than a real disc delivers them; FMV voices and CD music keep the pace of the disc. |
 | 14 | **Overclock (off by default)** | SELECT + R1 raises it (1.2x, 1.5x, 2x), SELECT + L1 lowers it; off every time the emulator starts. |
-| 15 | **No blur: nearest neighbour** | The picture is sampled nearest neighbour in Normal and in Full Screen (the cosine blend of Normal and the bilinear filter of Full Screen are gone): every game pixel has hard edges. |
+| 15 | **Sharp picture (Full Screen)** | In Screen Mode "Full Screen" the stretch of the picture to the screen is a sharp bilinear: game pixels keep hard edges and neighbouring ones have the same width, with a one pixel blend only at each edge (like DuckStation's "Bilinear (Sharp)"). Normal is unchanged. |
 | 10 | **No dithering** | The ordered dither the PS1 GPU applies to shaded polygons is gone: gradients are smooth on a modern TV. |
 
 Confirmed on a console (Castlevania: Symphony of the Night and Chrono Cross, NTSC, webMAN MOD 1.47.48): features
@@ -226,8 +226,8 @@ untouched. The raw sector checksum (EDC/ECC) is not recomputed and nothing check
 | `ps3mapi_patch.py` | The in-place word patches (`CODE`, `CONSTANTS`) and the live patcher |
 | `cave_dpad.py` (also the Parasite Eve d-pad), `cave_analog.py`, `cave_memcard.py`, `cave_percard.py`, `cave_fullscreen.py`, `nodither.py` | New code placed in the 4 KB text segment extension (`0x1a9380`) |
 | `unhide_iso.py` | Clears the ISO9660 hidden flag of the root directory of a disc image (Legend of Mana) |
-| `nofilter.py` | The five words that make every stretch of the picture nearest neighbour (feature 15) |
-| `tests/ppcsim.py` | A PowerPC simulator for whole emulator functions; `tests/test_nofilter.py` runs the display function with it |
+| `sharp.py`, `fpasm.py` | The sharp bilinear fragment program for Full Screen, and the assembler of RSX fragment programs that writes it (feature 15) |
+| `tests/ppcsim.py` | A PowerPC simulator for whole emulator functions; `tests/test_sharp_draw.py` runs the display function with it |
 | `ppcasm.py` | Tiny PowerPC assembler with labels, only what the caves use |
 | `tests/` | `test_patch.py` (container), `test_emulation.py` (runs the real emulator code in a PowerPC interpreter) |
 | `installer/` | The PS3 app (PSL1GHT), its tests and the packaging tools |
@@ -315,7 +315,7 @@ outside that table, like the vibration option of feature 3 (the system menu keep
 An earlier build forced bits 0 and 1 of setting 49, which the display handler reads; it was removed because it never
 controlled those options.
 
-### 15. No blur: nearest neighbour, and why there is no upscaler like DuckStation's
+### 15. Sharp picture in Full Screen, and why there is no upscaler like DuckStation's
 
 **Is the emulator at 720p?** The output surfaces are 1280x720 (pitch 5120, measured on the console), but only the last
 step is: the PS1 GPU is emulated in software on the SPUs (`gpusoft.cc`) at the native size into a 1024x512 VRAM, and the
@@ -327,48 +327,45 @@ hardware renderer (OpenGL, Vulkan, D3D): it draws the polygons again at 2x to 16
 geometry. Here the polygons are rasterised by SPU code into a fixed 1024x512 VRAM that games also read and write as
 data (framebuffer copies, texture uploads, CLUT); there is no polygon list for the RSX to redraw and no room in the SPU
 local store for a bigger VRAM. It would be a new GPU emulation, not a patch of this binary. What DuckStation also has,
-and what is possible, is its display scaling: nearest neighbour here, "Bilinear (Sharp)" below.
+and what is possible, is its display scaling, and "Bilinear (Sharp)" is what Full Screen has now.
 
 **The picture is drawn twice, and only the second draw scales it** (found by running the display function, `0x113f08`,
 in `tests/ppcsim.py`):
 
 | Draw | Reads | Writes | Stock | Now |
 |---|---|---|---|---|
-| 1 | VRAM, A1R5G5B5 (15 bit) or B8 (24 bit, FMV) | a 720x512 A8R8G8B8 buffer (the render target, pitch 2880) | 15 bit: colour program `fp1`/`fp2`, filter LINEAR (`r31 = 2 - flag` at `0x114214`; NEAREST for an interlaced field); 24 bit: `fp3`/`fp4`, NEAREST | 15 bit NEAREST (`li r31,1`) |
-| 2, Normal | the buffer | the 1280x720 screen, a 4:3 window | `vp1` + `fp5`: a shader that blends the two nearest texels with a cosine weight (NEAREST taps); `vp1` adds half a texel to u | `vp0` + `fp0`, a plain texture read, NEAREST (the pair Full Screen already uses) |
-| 2, Full Screen | the buffer | the screen, edge to edge | `vp0` + `fp0` with filter LINEAR (`li r6,2`, `li r7,2` at `0x115d78`) | NEAREST |
+| 1 | VRAM, A1R5G5B5 (15 bit) or B8 (24 bit, FMV) | a 720x512 A8R8G8B8 buffer (the render target, pitch 2880) | 15 bit: colour program `fp1`/`fp2`, filter LINEAR (`r31 = 2 - flag` at `0x114214`; NEAREST for an interlaced field); 24 bit: `fp3`/`fp4`, NEAREST | unchanged |
+| 2, Normal | the buffer | the 1280x720 screen, a 4:3 window | `vp1` + `fp5`: a shader that blends the two nearest texels with a cosine weight (NEAREST taps); `vp1` adds half a texel to u | unchanged |
+| 2, Full Screen | the buffer | the screen, edge to edge | `vp0` + `fp0` (a plain texture read) with filter LINEAR | `vp0` + the sharp program, filter LINEAR |
 
 The first draw is a colour conversion, not a stretch: the second draw reads only the declared area of the buffer (its
 texture coordinates are the size of that area, 253x238 in Castlevania, measured on the console with an earlier build),
-so the game is written at its own size into a corner of the 720x512 buffer. Its LINEAR filter does nothing while the
-pixels line up and would blur if they did not; NEAREST cannot blur either way. The blur was in the second draw, the only
-one that scales: the cosine blend in Normal (a 3x stretch of 320 wide, smoothed over a full game pixel) and the bilinear
-filter in Full Screen. `nofilter.py` changes five words: the three filter loads, and the two TOC slots (`0x1bc664`,
-`0x1bc668`) the init code takes the programs of Normal's second draw from, which now name `vp0` and `fp0`. Nothing new runs
-on the RSX: those are the programs Full Screen already draws with (the init code stores `vp0` in `0x1620378`, the vertex
-program Full Screen binds, and `fp0` in `0x1620478`). The 24 bit picture and the interlaced field already used NEAREST.
+so the game is written at its own size into a corner of the 720x512 buffer. The blur is in the second draw, the only
+one that scales, and the scale is almost never a whole number (320 wide to 1280 is 4x, but 240 lines to 720 is 3.1x and
+512 wide to 1280 is 2.5x), so the stock bilinear filter smears every pixel edge over a game pixel.
 
-What it costs: with no blending a game pixel is a whole number of output pixels only when the scale is whole. Full Screen
-is exact for 320 wide (4x), 256 wide (5x) and 640 wide (2x). Normal draws the picture 939 pixels wide (the 4:3 window of
-feature 1), so 320 wide is 2.93x: three output pixels for every game pixel but one in fifteen, which gets two. Elsewhere
-neighbouring game pixels differ by one output pixel. Vertically a 240 line game shows its 232 lines over 720 pixels
-(3.1x, one row in ten is one pixel longer, hardly visible) and a 480 line one is 1.55x. The coarse cases, where adjacent
-pixels alternate 1 and 2 output pixels or 2 and 3, are 640 wide in Normal (1.47x), 512 wide in Normal (1.83x), 384 and 368
-wide in Normal (2.4x and 2.6x), 480 lines (1.55x) and 512 wide in Full Screen (2.5x): look at those on the TV first.
-This is what nearest neighbour is; a filter that evens them out needs a shader in the second draw.
+**What Full Screen does now.** `sharp.py` writes a new fragment program of 20 instructions (`fpasm.py` assembles it) in
+the free cave of the emulator and points the TOC slot the init code reads the Full Screen program from (`0x1bc63c`,
+one reader at `0x116a48`) to it. The program takes the texture coordinate `u` in texels (the buffer is unnormalised),
+finds the nearest texel edge `b = floor(u + 0.5)`, measures the distance `d = u - b`, and gets the output pixels per
+texel `s = 1 / |du/dx|` from the derivative of the coordinate (`DDX`, `DDY`, so it is right at any game width). It samples at
+`b + clamp(d * s, -0.5, 0.5)`: the hardware bilinear filter then blends only inside a band one output pixel wide around
+each edge, and the rest of every game pixel is a pure texel. The result is as crisp as nearest neighbour and, unlike it,
+every game pixel is within one output pixel of the same width. This replaces the nearest neighbour of the first attempt
+(v2.29), which was crisp but looked like a grid at the scales that are not whole.
 
-**A sharper compromise was written and not shipped.** DuckStation's "Bilinear (Sharp)" (the sample point stays in the
-middle of the game pixel except in a band one output pixel wide around each pixel edge, so edges are crisp and uneven
-pixels are blended) needs a new fragment program. One was written, with an assembler for RSX fragment programs
-(`fpasm.py`, bit exact against the emulator's own 521 instructions), and tested in a simulator, but it was put in the first
-draw, which does not scale, and a shader that cannot be seen on a console should not be the default of a release. It is
-kept on the branch `feat/sharp-bilinear-picture` of this repository as a start for a version in the second draw.
+**What was tried and does not work.** NEAREST in the first draw (`li r31,1` at `0x114214`) shows a black screen in Chrono
+Cross (Disc 1) on the console, with the three filter words of v2.29 together and with that word alone. NEAREST in the second
+draw of Full Screen alone works but looks like a grid. Screen Mode Normal was not changed: a build that gives it the same
+program (the TOC slots `0x1bc664`, `0x1bc668`, the plain vertex program `vp0` and the inline filter command at
+`0x1155b4` set to LINEAR) exists as a test package and was not tried on a console.
 
-Tested: the real display function run in the simulator for every combination of 15/24 bit, Normal/Full Screen, the four
-values of setting 49 and the interlaced field. The stock build shows LINEAR and the cosine blend where described above; the
-patched one shows NEAREST at every texture bind (library calls and inline commands), the plain programs in Normal,
-the same inline commands and calls as before, and the stock programs of the 24 bit picture and of Full Screen. The five
-patched words are the only difference. **Not tested: a console.**
+Tested: the real display function run in the PowerPC simulator for every combination of 15/24 bit, Normal/Full Screen,
+the four values of setting 49, the interlaced field, six widths and two heights (Full Screen binds the new program with
+the LINEAR filter, everything else is the same calls and inline commands, Normal and the first draw are bit for bit as
+before), the shader run in a small fragment simulator against the formula and against a bilinear sampler (stripes stay
+crisp and even at every scale from 1.5x to 5x), and the assembler against the 521 instructions of the emulator's own
+programs. Seen on the console: Chrono Cross in Full Screen looks sharp, without a black screen.
 
 ### Tests
 
