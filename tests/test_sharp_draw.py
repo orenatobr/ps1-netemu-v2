@@ -1,4 +1,4 @@
-"""The picture is no longer filtered: every texture the display function binds for it is sampled NEAREST.
+"""The sharp picture in the display function: the second draw (the only one that scales) runs the sharp program.
 
 The tests run the real display function of the emulator (0x113f08, up to its return) in the PowerPC simulator
 `ppcsim.py` for one frame of a 320x240 game, and read what it sends to the RSX: the calls of the graphics library
@@ -16,13 +16,14 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import nofilter as N
+import sharp as N
 import ppcsim as S
 import ps1_netemu_patch as P
 
 pytestmark = pytest.mark.skipif("PS1_NETEMU_SELF" not in os.environ, reason="stock SELF not provided")
 
-TOC = N.TOC
+TOC = 0x1C3D30
+VP0, FP0, VP1, FP5 = N.VP0, N.FP0_VA, N.VP1, N.FP5
 CTX, BUF, STACK, DESC = 0x30000000, 0x40000000, 0x7000000, 0x32000000
 PROGRAMS = {0x1BE864: "vp0", 0x1BE9D4: "vp1", 0x1BECB4: "fp1", 0x1BEEA4: "fp2", 0x1BF214: "fp3", 0x1BF6B4: "fp4",
             0x1BEBA4: "fp0", 0x1BFC24: "fp5", 0x1BFEE4: "fp6"}
@@ -163,8 +164,8 @@ def test_the_init_code_reads_the_programs_of_the_second_draw_from_the_two_toc_sl
     assert (word(stock, 0x117180), word(stock, 0x117188)) == (lwz(0, -30412), stw(0, 340, 29))  # vertex program
     assert (word(stock, 0x117200), word(stock, 0x117210)) == (lwz(9, -30408), stw(9, 364, 29))  # fragment program
     assert (word(stock, 0x115290), word(stock, 0x11527C)) == (lwz(4, 364, 20), lwz(4, 340, 20))
-    assert (glob(stock, -30412), glob(stock, -30408)) == (N.VP1, N.FP5)
-    assert (glob(stock, -30452), glob(stock, -30488)) == (N.FP0, N.VP0)  # what Full Screen draws with
+    assert (glob(stock, -30412), glob(stock, -30408)) == (VP1, FP5)
+    assert (glob(stock, -30452), glob(stock, -30488)) == (FP0, VP0)  # what Full Screen draws with
 
 
 def test_only_the_init_code_and_the_display_function_read_the_two_slots(elfs):
@@ -205,91 +206,99 @@ def test_stock_interlaced_field_and_24_bit_first_draws_are_nearest(elfs):
 
 # ---- the frame in the patched emulator -----------------------------------------------------------------------------
 
+def sharp_va() -> int:
+    return P.SHARP_VA
+
+
+def second_draw(frame: Frame) -> tuple[str, str]:
+    """(vertex program, fragment program) of the second draw, by name."""
+    names = {**PROGRAMS, sharp_va(): "sharp"}
+    return names.get(frame.args("vertex")[1][1], "?") if len(frame.args("vertex")) > 1 else "?", \
+        names.get(frame.args("fragment")[1][1], "?")
+
+
+@pytest.mark.parametrize("bpp24", [0, 1])
+@pytest.mark.parametrize("setting49", [0, 1, 2, 3])
+@pytest.mark.parametrize("field", [0, 1])
+def test_full_screen_second_draw_runs_the_sharp_program_with_the_linear_filter(elfs, bpp24, setting49, field):
+    stock, patched = elfs
+    for upconvert in (1, 2):
+        frame = run_frame(patched, bpp24=bpp24, upconvert=upconvert, setting49=setting49, field=field)
+        before = run_frame(stock, bpp24=bpp24, upconvert=upconvert, setting49=setting49, field=field)
+        assert bound(frame, "fragment")[1] == "0x%x" % sharp_va() and bound(before, "fragment")[1] == "fp0"
+        assert filters(frame) == filters(before)  # the filter is LINEAR as before: the shader moves the sample point
+        assert frame.draws == 2
+
+
+@pytest.mark.parametrize("bpp24", [0, 1])
+@pytest.mark.parametrize("setting49", [0, 1, 2, 3])
+@pytest.mark.parametrize("field", [0, 1])
+def test_normal_is_exactly_as_before(elfs, bpp24, setting49, field):
+    """Normal keeps the cosine blend (the variant with the sharp program is test package 30B, not tried on a console)."""
+    stock, patched = elfs
+    a = run_frame(stock, bpp24=bpp24, setting49=setting49, field=field)
+    b = run_frame(patched, bpp24=bpp24, setting49=setting49, field=field)
+    assert a.commands == b.commands and a.calls == b.calls
+    assert bound(b, "fragment")[1] == "fp5" and bound(b, "vertex") == ["vp0", "vp1", "vp0"]
+
+
 @pytest.mark.parametrize("bpp24", [0, 1])
 @pytest.mark.parametrize("upconvert", [0, 1, 2])
 @pytest.mark.parametrize("setting49", [0, 1, 2, 3])
-@pytest.mark.parametrize("field", [0, 1])
-def test_every_texture_of_the_frame_is_sampled_nearest(elfs, bpp24, upconvert, setting49, field):
-    _, patched = elfs
-    frame = run_frame(patched, bpp24=bpp24, upconvert=upconvert, setting49=setting49, field=field)
-    assert filters(frame) == [(NEAREST, NEAREST)] * 2
-    assert frame.draws == 2
-
-
-@pytest.mark.parametrize("setting49,first", [(0, "fp1"), (1, "fp2")])
-def test_normal_draws_the_buffer_with_the_plain_programs(elfs, setting49, first):
-    _, patched = elfs
-    frame = run_frame(patched, setting49=setting49)
-    assert bound(frame, "fragment")[:2] == [first, "fp0"]  # the colour program is as before; no cosine blend
-    assert bound(frame, "vertex") == ["vp0"] * 3  # and no half texel offset in u
-    assert "fp5" not in bound(frame, "fragment") and "vp1" not in bound(frame, "vertex")
-
-
-def test_the_24_bit_picture_keeps_its_programs(elfs):
+def test_the_first_draw_and_the_geometry_are_as_before(elfs, bpp24, upconvert, setting49):
+    """The first draw (the colour conversion, NEAREST there black-screened Chrono Cross) is not touched at all."""
     stock, patched = elfs
-    assert bound(run_frame(patched, bpp24=1), "fragment")[0] == bound(run_frame(stock, bpp24=1), "fragment")[0] == "fp3"
-    assert bound(run_frame(patched, bpp24=1, setting49=1), "fragment")[0] == "fp4"
+    a = run_frame(stock, bpp24=bpp24, upconvert=upconvert, setting49=setting49)
+    b = run_frame(patched, bpp24=bpp24, upconvert=upconvert, setting49=setting49)
+    assert [n for n, _ in a.calls] == [n for n, _ in b.calls]
+    assert a.commands[:1] == b.commands[:1]
+    assert bound(a, "fragment")[0] == bound(b, "fragment")[0] and filters(a)[0] == filters(b)[0]
+    assert bound(a, "vertex")[0] == bound(b, "vertex")[0]
 
 
-def test_full_screen_binds_what_it_bound_before(elfs):
+def test_full_screen_sends_exactly_the_same_inline_commands(elfs):
     stock, patched = elfs
-    for upconvert in (1, 2):
-        assert bound(run_frame(patched, upconvert=upconvert), "fragment") == bound(run_frame(stock, upconvert=upconvert), "fragment")
+    assert run_frame(stock, upconvert=1).commands == run_frame(patched, upconvert=1).commands
 
 
-@pytest.mark.parametrize("upconvert", [0, 1])
+@pytest.mark.parametrize("upconvert", [1, 2])
 @pytest.mark.parametrize("height", [240, 480])
 @pytest.mark.parametrize("width", [256, 320, 368, 384, 512, 640])
-def test_every_width_and_height_of_a_game_is_sampled_nearest(elfs, width, height, upconvert):
+def test_every_width_and_height_of_a_game_runs_the_sharp_program_in_full_screen(elfs, width, height, upconvert):
     """The display function branches on the width (256, 320, 384, 512, 640 and the rest) and the height."""
     stock, patched = elfs
     frame = run_frame(patched, width=width, height=height, upconvert=upconvert)
-    assert filters(frame) == [(NEAREST, NEAREST)] * 2 and frame.draws == 2
-    if upconvert == 0:
-        assert bound(frame, "fragment")[1] == "fp0" and set(bound(frame, "vertex")) == {"vp0"}
-    stock_frame = run_frame(stock, width=width, height=height, upconvert=upconvert)
-    assert (LINEAR, LINEAR) in filters(stock_frame) or upconvert == 0  # the stock build blurred it (Normal: the cosine blend)
-    assert [n for n, _ in stock_frame.calls] == [n for n, _ in frame.calls]  # and made the same calls
+    before = run_frame(stock, width=width, height=height, upconvert=upconvert)
+    assert bound(frame, "fragment")[1] == "0x%x" % sharp_va() and frame.draws == 2
+    assert filters(frame)[-1] == (LINEAR, LINEAR)
+    assert [n for n, _ in before.calls] == [n for n, _ in frame.calls]
 
 
-@pytest.mark.parametrize("upconvert", [0, 1])
-def test_with_the_special_descriptor_word_only_the_second_draw_runs_and_it_is_nearest(elfs, upconvert):
-    """The word at +40 skips the first draw (nothing new to convert); the buffer is still stretched to the screen."""
+def test_with_the_special_descriptor_word_only_the_second_draw_runs(elfs):
+    """The word at +40 skips the first draw (nothing new to convert); the buffer is still stretched with the sharp program."""
     stock, patched = elfs
-    frame = run_frame(patched, special=1, upconvert=upconvert)
-    assert filters(frame) == [(NEAREST, NEAREST)] and frame.draws == 1
-    assert filters(run_frame(stock, special=1, upconvert=upconvert)) == ([(NEAREST, NEAREST)] if upconvert == 0 else [(LINEAR, LINEAR)])  # Normal: the cosine blend
-
-
-def test_normal_sends_the_same_inline_commands_and_makes_the_same_calls(elfs):
-    """The geometry, the formats and the draw are as before: only which programs are bound changed."""
-    stock, patched = elfs
-    a, b = run_frame(stock), run_frame(patched)
-    assert a.commands == b.commands
-    assert [n for n, _ in a.calls] == [n for n, _ in b.calls]
+    frame = run_frame(patched, special=1, upconvert=1)
+    assert frame.draws == 1 and filters(frame) == [(LINEAR, LINEAR)]
+    assert bound(frame, "fragment")[0] == "0x%x" % sharp_va()  # (the first draw's program is bound again after it, as in stock)
+    assert run_frame(stock, special=1, upconvert=0).commands == run_frame(patched, special=1, upconvert=0).commands
 
 
 # ---- the patch ----------------------------------------------------------------------------------------------------
 
-def test_the_patch_changes_exactly_its_five_words(elfs):
+def test_the_patch_changes_the_full_screen_slot_and_the_cave_only(elfs):
     stock, patched = elfs
-    without = P.apply_patches(P.extend_text(stock), tuple(p for p in P.PATCHES if (p.va, p.old, p.new) not in
-                                                          {(va, o, n) for va, o, n, _ in N.PATCHES}))
-    changed = [va for va, *_ in N.PATCHES if word(without, va) != word(patched, va)]
-    assert sorted(changed) == sorted(va for va, *_ in N.PATCHES) and len(changed) == 5
-    diff = {i // 4 * 4 for i in range(len(patched)) if patched[i] != without[i]}
-    assert diff == {P._va_to_off(patched, va) for va in changed}
+    assert (word(stock, N.FS_SLOT), word(patched, N.FS_SLOT)) == (FP0, sharp_va())
+    for slot in (0x1BC664, 0x1BC668):  # Normal's slots stay stock
+        assert word(patched, slot) == word(stock, slot)
+    assert word(patched, 0x1155B4) == word(stock, 0x1155B4) == 0x3C000101  # Normal's NEAREST filter command
 
 
-def test_the_programs_the_slots_now_name_are_in_the_stock_image(elfs):
+def test_the_first_draw_filter_word_is_stock(elfs):
+    """`li r31,1` at 0x114214 (NEAREST in the colour conversion) black-screened Chrono Cross on the console (29C)."""
+    stock, patched = elfs
+    assert word(patched, 0x114214) == word(stock, 0x114214) == 0x23FF0002  # subfic r31,r31,2
+
+
+def test_the_programs_the_slots_name_are_in_the_image(elfs):
     _, patched = elfs
-    assert (word(patched, N.VP_SLOT), word(patched, N.FP_SLOT)) == (N.VP0, N.FP0)
-    for va, profile in ((N.VP0, 7003), (N.FP0, 7004), (N.VP1, 7003), (N.FP5, 7004)):  # the cosine blend stays in the file, unused
-        assert word(patched, va) == profile
-
-
-def test_the_new_instructions_are_the_loads_of_one(elfs):
-    _, patched = elfs
-    assert word(patched, N.FILTER_VA) == 0x38000000 | 31 << 21 | 1  # li r31,1
-    assert word(patched, N.FULL_MIN_VA) == 0x38000000 | 6 << 21 | 1  # li r6,1
-    assert word(patched, N.FULL_MAG_VA) == 0x38000000 | 7 << 21 | 1  # li r7,1
+    assert word(patched, VP0) == 7003 and word(patched, FP0) == 7004 and word(patched, sharp_va()) == 7004
