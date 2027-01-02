@@ -2,6 +2,12 @@
 
 Every release lists what changed here, newest first. The section of a version is its release notes: `installer/tools/release_notes.sh` prints it and `installer/tools/dist.sh` refuses to package a version that has none. The version lives in `VERSION`; the package and the app show it, the tag is `v<version>`.
 
+## v2.31
+- The app now sits in the Video column of the XMB. Its package category (`CATEGORY` in `installer/pkg/sfo.xml`) was `HG`, which the XMB lists in the Game column next to the PS3 games from the PlayStation Store (PSN), so the installer was mixed in with them. It is `AV` now, the category the firmware sends to the Video column. The emulator inside the package is the same as v2.30.
+- Why not the other codes: `SF` hides the icon from the XMB, `HM` moves it to the PlayStation Network tab, and a made-up code lands in "Unknown" and does not open. `AV` was tried on a console with the same kind of package (HomeTidy PS3): the icon shows in the Video column.
+- Tests: `tests/test_package_category.py` reads the package metadata and requires a category the console accepts and `AV`.
+- Not checked on a console: opening the installer from the Video column. If it does not open, the fallback is `HM` (PlayStation Network tab).
+
 ## v2.30
 - Sharp picture in Full Screen. The stretch of the game to the screen is now DuckStation's "Bilinear (Sharp)": game pixels keep hard edges and neighbouring ones have the same width, with a blend of one output pixel only at each edge. It is a new fragment program of the second draw (the only one that scales the picture): it moves the sample point to the middle of the texel everywhere but in a band one output pixel wide around each edge, using the derivative of the texture coordinate (`DDX`/`DDY`) for the scale, so it is right at any game width. `sharp.py` writes it in the free cave and points the TOC slot of the Full Screen program (`0x1bc63c`) to it; `fpasm.py` is the assembler. The filter of Full Screen stays LINEAR.
 - Fixes the black screen of Chrono Cross (Disc 1) that v2.29 had. It came from the filter word of the first draw (`li r31,1` at `0x114214`, NEAREST in the colour conversion): that word alone black-screens the game on the console, and so did the three filter words together. v2.30 does not touch the first draw. The nearest neighbour of v2.29 in Full Screen alone worked but looked like a grid at the scales that are not whole numbers, which is why it is replaced and not kept.
