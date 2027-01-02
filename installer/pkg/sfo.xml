@@ -10,7 +10,7 @@
 		1
 	</value>
 	<value name="CATEGORY" type="string">
-		HG
+		AV
 	</value>
 	<value name="LICENSE" type="string">
 		Installs a patched ps1_netemu.self (analog mode on at boot, vertical overscan) and keeps a backup of the original. Licensed under GPL-2.0. Not affiliated with Sony Interactive Entertainment.

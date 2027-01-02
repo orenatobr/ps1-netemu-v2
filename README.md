@@ -163,7 +163,7 @@ on a console.
 
 1. Copy `ps1_netemu_v<version>.pkg` to the console (USB drive or `/dev_hdd0/packages`) and install it from the XMB
    (Game > Package Manager > Install Package Files).
-2. Open **PS1 Emulator Patch**. Press **Cross** (or Circle with the Japanese layout) to install, **Triangle** to
+2. Open **PS1 Emulator Patch** (it is in the Video column of the XMB, not with the games). Press **Cross** (or Circle with the Japanese layout) to install, **Triangle** to
    restore the original, the other face button to exit. A progress bar with the current stage and a percentage
    shows while it works; do not turn off the console until it ends.
 3. Close the game and open it again: the emulator reads its file at launch.
